@@ -2,13 +2,16 @@
 set -euo pipefail
 
 APP_NAME="jaguartun"
+SCRIPT_PATH="/usr/local/bin/${APP_NAME}"
 CONFIG_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 CERT_DIR="${CONFIG_DIR}/certs"
 CERT_FILE="${CERT_DIR}/fullchain.pem"
 KEY_FILE="${CERT_DIR}/privkey.pem"
 META_FILE="${CONFIG_DIR}/${APP_NAME}.env"
+BBR_CONF="/etc/sysctl.d/99-bbr.conf"
 INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/<YOUR_USERNAME>/jaguartun/main/jaguartun.sh"
 
 require_root() {
   if [[ "$EUID" -ne 0 ]]; then
@@ -84,6 +87,37 @@ install_xray_core() {
   bash -c "$(curl -fsSL "${INSTALLER_URL}")" @ install --without-geodata
 }
 
+enable_bbr() {
+  local current_cc current_qdisc available_cc
+  current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+  current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+
+  if [[ "$current_cc" == "bbr" && "$current_qdisc" == "fq" ]]; then
+    echo "TCP BBR (with fq) is already active."
+    return 0
+  fi
+
+  modprobe tcp_bbr 2>/dev/null || true
+  modprobe sch_fq 2>/dev/null || true
+
+  available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")
+  if [[ " ${available_cc} " != *" bbr "* ]]; then
+    echo "Warning: This kernel does not advertise tcp_bbr. Skipping BBR setup."
+    return 0
+  fi
+
+  cat > "${BBR_CONF}" <<EOF
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF
+
+  if sysctl -p "${BBR_CONF}" >/dev/null 2>&1; then
+    echo "TCP BBR enabled: $(sysctl -n net.ipv4.tcp_congestion_control) (qdisc: $(sysctl -n net.core.default_qdisc))."
+  else
+    echo "Warning: Could not apply ${BBR_CONF} automatically."
+  fi
+}
+
 generate_leaf_cert() {
   local raw_sni="$1"
   local clean_sni
@@ -155,6 +189,65 @@ cert_is_leaf() {
     return 1
   fi
   openssl x509 -in "${CERT_FILE}" -noout -ext basicConstraints 2>/dev/null | grep -q "CA:FALSE"
+}
+
+write_xray_config() {
+  local port="$1"
+  local uuid="$2"
+  local ws_path="$3"
+
+  mkdir -p "${CONFIG_DIR}"
+  cat > "${CONFIG_FILE}" <<EOF
+{
+  "log": {
+    "access": "none",
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "port": ${port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${uuid}"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": [
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "${CERT_FILE}",
+              "keyFile": "${KEY_FILE}"
+            }
+          ]
+        },
+        "wsSettings": {
+          "path": "${ws_path}"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ]
+}
+EOF
+
+  local xray_group
+  xray_group=$(id -gn xray 2>/dev/null || echo "nobody")
+  chown root:"${xray_group}" "${CONFIG_FILE}"
+  chmod 640 "${CONFIG_FILE}"
 }
 
 write_meta() {
@@ -267,60 +360,12 @@ configure_vless() {
   cert_sha256=$(get_cert_sha256_hex)
   spki_sha256=$(get_spki_sha256_b64)
 
-  echo "Writing Xray-core configuration..."
-  mkdir -p "${CONFIG_DIR}"
-  cat > "${CONFIG_FILE}" <<EOF
-{
-  "log": {
-    "loglevel": "warning"
-  },
-  "inbounds": [
-    {
-      "port": ${port},
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          {
-            "id": "${uuid}"
-          }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "security": "tls",
-        "tlsSettings": {
-          "alpn": [
-            "http/1.1"
-          ],
-          "certificates": [
-            {
-              "certificateFile": "${CERT_FILE}",
-              "keyFile": "${KEY_FILE}"
-            }
-          ]
-        },
-        "wsSettings": {
-          "path": "${ws_path}"
-        }
-      }
-    }
-  ],
-  "outbounds": [
-    {
-      "protocol": "freedom",
-      "tag": "direct"
-    }
-  ]
-}
-EOF
-
-  local xray_group
-  xray_group=$(id -gn xray 2>/dev/null || echo "nobody")
-  chown root:"${xray_group}" "${CONFIG_FILE}"
-  chmod 640 "${CONFIG_FILE}"
-
+  echo "Writing optimized Xray-core configuration..."
+  write_xray_config "${port}" "${uuid}" "${ws_path}"
   write_meta "${server_ip}" "${sni_host}" "${port}" "${ws_path}" "${remark}" "${uuid}" "${cert_sha256}" "${spki_sha256}"
+
+  echo "Enabling TCP BBR congestion control..."
+  enable_bbr
 
   echo "Validating configuration and starting Xray..."
   /usr/local/bin/xray run -test -config "${CONFIG_FILE}"
@@ -330,6 +375,20 @@ EOF
   echo ""
   echo "Setup complete."
   show_links
+}
+
+apply_optimizations() {
+  echo ""
+  echo "=== Applying Performance Optimizations ==="
+  enable_bbr
+
+  if load_meta; then
+    write_xray_config "${PORT}" "${UUID}" "${WS_PATH}"
+    /usr/local/bin/xray run -test -config "${CONFIG_FILE}"
+    systemctl restart xray
+    echo "Config updated with access logging disabled (existing UUID and cert preserved)."
+  fi
+  echo ""
 }
 
 show_links() {
@@ -364,7 +423,7 @@ show_links() {
   echo ""
   echo "Tip: For strict pinned TLS on Sing-box TUN clients, use menu option 2."
   if ! cert_is_leaf; then
-    echo "Warning: Existing cert is not CA:FALSE. Run menu option 7 to regenerate."
+    echo "Warning: Existing cert is not CA:FALSE. Run menu option 9 to regenerate."
   fi
   echo ""
 }
@@ -414,6 +473,13 @@ check_status() {
   echo "=== Service Status ==="
   /usr/local/bin/xray version 2>/dev/null | head -n 1 || echo "Xray binary not found."
   echo "Systemd state : $(systemctl is-active xray 2>/dev/null || true)"
+  echo "TCP BBR       : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown))"
+
+  if [[ -f "${CONFIG_FILE}" ]] && grep -q '"access": "none"' "${CONFIG_FILE}"; then
+    echo "Access log    : disabled (optimized)"
+  else
+    echo "Access log    : default (run option 6 to disable)"
+  fi
 
   if [[ -f "${CERT_FILE}" ]]; then
     local expiry
@@ -422,7 +488,7 @@ check_status() {
     if cert_is_leaf; then
       echo "Cert profile  : CA:FALSE leaf (Xray v26+ pinned compatible)"
     else
-      echo "Cert profile  : WARNING - CA:TRUE (regenerate via option 7)"
+      echo "Cert profile  : WARNING - CA:TRUE (regenerate via option 9)"
     fi
   else
     echo "Cert status   : Missing (${CERT_FILE})"
@@ -456,6 +522,43 @@ update_core() {
   echo ""
 }
 
+update_script() {
+  echo ""
+  local target_url="${SCRIPT_URL}"
+  if [[ "$target_url" == *"<YOUR_USERNAME>"* ]]; then
+    echo "SCRIPT_URL still contains the <YOUR_USERNAME> placeholder."
+    read -r -p "Enter raw GitHub URL for jaguartun.sh (or press Enter to cancel): " target_url
+    if [[ -z "$target_url" ]]; then
+      echo "Script update cancelled."
+      return
+    fi
+  fi
+
+  echo "Downloading latest ${APP_NAME} from:"
+  echo "  ${target_url}"
+
+  local tmp_script
+  tmp_script=$(mktemp)
+
+  if ! curl -fsSL --max-time 15 "${target_url}" -o "${tmp_script}"; then
+    rm -f "${tmp_script}"
+    echo "Error: Download failed. Existing script was not modified."
+    return
+  fi
+
+  if ! head -n 1 "${tmp_script}" | grep -q '^#!/usr/bin/env bash' || ! bash -n "${tmp_script}" 2>/dev/null; then
+    rm -f "${tmp_script}"
+    echo "Error: Downloaded file failed bash validation. Existing script was not modified."
+    return
+  fi
+
+  install -m 755 "${tmp_script}" "${SCRIPT_PATH}"
+  rm -f "${tmp_script}"
+  echo "${APP_NAME} updated successfully. Reloading menu..."
+  echo ""
+  exec "${SCRIPT_PATH}"
+}
+
 restart_service() {
   echo "Restarting Xray..."
   systemctl restart xray
@@ -480,39 +583,43 @@ uninstall_all() {
 
   bash -c "$(curl -fsSL "${INSTALLER_URL}")" @ remove --purge || true
   rm -rf "${CONFIG_DIR}"
-  rm -f "/usr/local/bin/${APP_NAME}"
+  rm -f "${SCRIPT_PATH}" "${BBR_CONF}"
   echo "Xray-core and ${APP_NAME} have been completely removed."
   exit 0
 }
 
 show_menu() {
   while true; do
-    echo "======================================="
-    echo "       jaguartun Minimal Manager"
-    echo "======================================="
-    echo "1) Show VLESS Links (Xray v26+ & Fallback)"
-    echo "2) Show Sing-box Pinned Outbound JSON"
-    echo "3) Check Service & Cert Status"
-    echo "4) Update Xray-core"
-    echo "5) Restart Service"
-    echo "6) View Recent Logs"
-    echo "7) Reconfigure Account"
-    echo "8) Uninstall"
-    echo "0) Exit"
-    echo "======================================="
-    read -r -p "Select an option [0-8]: " choice
+    echo "=========================================="
+    echo "        jaguartun Minimal Manager"
+    echo "=========================================="
+    echo "1)  Show VLESS Links (Xray v26+ & Fallback)"
+    echo "2)  Show Sing-box Pinned Outbound JSON"
+    echo "3)  Check Service, Cert & BBR Status"
+    echo "4)  Update Xray-core"
+    echo "5)  Update jaguartun Script"
+    echo "6)  Enable TCP BBR & Optimize Config"
+    echo "7)  Restart Service"
+    echo "8)  View Recent Logs"
+    echo "9)  Reconfigure Account"
+    echo "10) Uninstall"
+    echo "0)  Exit"
+    echo "=========================================="
+    read -r -p "Select an option [0-10]: " choice
 
     case "$choice" in
       1) show_links ;;
       2) show_singbox_json ;;
       3) check_status ;;
       4) update_core ;;
-      5) restart_service ;;
-      6) view_logs ;;
-      7) configure_vless ;;
-      8) uninstall_all ;;
+      5) update_script ;;
+      6) apply_optimizations ;;
+      7) restart_service ;;
+      8) view_logs ;;
+      9) configure_vless ;;
+      10) uninstall_all ;;
       0) exit 0 ;;
-      *) echo "Invalid option. Choose between 0 and 8." ;;
+      *) echo "Invalid option. Choose between 0 and 10." ;;
     esac
   done
 }
