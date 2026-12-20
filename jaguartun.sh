@@ -471,7 +471,13 @@ EOF
 check_status() {
   echo ""
   echo "=== Service Status ==="
-  /usr/local/bin/xray version 2>/dev/null | head -n 1 || echo "Xray binary not found."
+  if [[ -x /usr/local/bin/xray ]]; then
+    local xray_ver
+    xray_ver=$(/usr/local/bin/xray version 2>/dev/null || true)
+    printf '%s\n' "${xray_ver%%$'\n'*}"
+  else
+    echo "Xray binary not found."
+  fi
   echo "Systemd state : $(systemctl is-active xray 2>/dev/null || true)"
   echo "TCP BBR       : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown))"
 
@@ -518,7 +524,9 @@ update_core() {
   fi
   systemctl restart xray
   echo "Update complete. Current state: $(systemctl is-active xray 2>/dev/null || true)"
-  /usr/local/bin/xray version | head -n 1
+  local xray_ver
+  xray_ver=$(/usr/local/bin/xray version 2>/dev/null || true)
+  printf '%s\n' "${xray_ver%%$'\n'*}"
   echo ""
 }
 
