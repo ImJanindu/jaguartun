@@ -33,10 +33,10 @@ Multi-user panels like 3X-UI are helpful when managing dozens of accounts, but t
 
 ## Quick Installation
 
-1. If you are replacing X-UI on the same server, stop it first so port `443` is free:
+1. If you are replacing 3X-UI on the same server, stop it first so port `443` is free:
 
 ```bash
-sudo systemctl disable --now x-ui
+sudo systemctl disable --now 3x-ui
 ```
 
 2. On Azure or another cloud provider, allow inbound **TCP** traffic on port `443` in your VM network firewall. If `ufw` is enabled on Ubuntu, allow it locally as well:
