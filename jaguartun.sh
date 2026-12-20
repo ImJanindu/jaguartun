@@ -11,7 +11,7 @@ KEY_FILE="${CERT_DIR}/privkey.pem"
 META_FILE="${CONFIG_DIR}/${APP_NAME}.env"
 BBR_CONF="/etc/sysctl.d/99-bbr.conf"
 INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
-SCRIPT_URL="https://raw.githubusercontent.com/<YOUR_USERNAME>/jaguartun/main/jaguartun.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh"
 
 require_root() {
   if [[ "$EUID" -ne 0 ]]; then
@@ -188,7 +188,9 @@ cert_is_leaf() {
   if [[ ! -f "${CERT_FILE}" ]]; then
     return 1
   fi
-  openssl x509 -in "${CERT_FILE}" -noout -ext basicConstraints 2>/dev/null | grep -q "CA:FALSE"
+  local ext_out
+  ext_out=$(openssl x509 -in "${CERT_FILE}" -noout -ext basicConstraints 2>/dev/null || true)
+  [[ "$ext_out" == *"CA:FALSE"* ]]
 }
 
 write_xray_config() {
@@ -532,29 +534,21 @@ update_core() {
 
 update_script() {
   echo ""
-  local target_url="${SCRIPT_URL}"
-  if [[ "$target_url" == *"<YOUR_USERNAME>"* ]]; then
-    echo "SCRIPT_URL still contains the <YOUR_USERNAME> placeholder."
-    read -r -p "Enter raw GitHub URL for jaguartun.sh (or press Enter to cancel): " target_url
-    if [[ -z "$target_url" ]]; then
-      echo "Script update cancelled."
-      return
-    fi
-  fi
-
   echo "Downloading latest ${APP_NAME} from:"
-  echo "  ${target_url}"
+  echo "  ${SCRIPT_URL}"
 
   local tmp_script
   tmp_script=$(mktemp)
 
-  if ! curl -fsSL --max-time 15 "${target_url}" -o "${tmp_script}"; then
+  if ! curl -fsSL --max-time 15 "${SCRIPT_URL}" -o "${tmp_script}"; then
     rm -f "${tmp_script}"
     echo "Error: Download failed. Existing script was not modified."
     return
   fi
 
-  if ! head -n 1 "${tmp_script}" | grep -q '^#!/usr/bin/env bash' || ! bash -n "${tmp_script}" 2>/dev/null; then
+  local first_line=""
+  IFS= read -r first_line < "${tmp_script}" || true
+  if [[ "$first_line" != "#!/usr/bin/env bash" ]] || ! bash -n "${tmp_script}" 2>/dev/null; then
     rm -f "${tmp_script}"
     echo "Error: Downloaded file failed bash validation. Existing script was not modified."
     return
@@ -601,17 +595,22 @@ show_menu() {
     echo "=========================================="
     echo "        jaguartun Minimal Manager"
     echo "=========================================="
-    echo "1)  Show VLESS Links (Xray v26+ & Fallback)"
-    echo "2)  Show Sing-box Pinned Outbound JSON"
-    echo "3)  Check Service, Cert & BBR Status"
-    echo "4)  Update Xray-core"
-    echo "5)  Update jaguartun Script"
-    echo "6)  Enable TCP BBR & Optimize Config"
-    echo "7)  Restart Service"
-    echo "8)  View Recent Logs"
-    echo "9)  Reconfigure Account"
+    echo "[ Credentials & Status ]"
+    echo " 1) Show VLESS Links (Xray v26+ & Fallback)"
+    echo " 2) Show Sing-box Pinned Outbound JSON"
+    echo " 3) Check Service, Cert & BBR Status"
+    echo ""
+    echo "[ Updates ]"
+    echo " 4) Update Xray-core"
+    echo " 5) Update jaguartun Script"
+    echo ""
+    echo "[ Maintenance ]"
+    echo " 6) Enable TCP BBR & Optimize Config"
+    echo " 7) Restart Service"
+    echo " 8) View Recent Logs"
+    echo " 9) Reconfigure Account"
     echo "10) Uninstall"
-    echo "0)  Exit"
+    echo " 0) Exit"
     echo "=========================================="
     read -r -p "Select an option [0-10]: " choice
 
