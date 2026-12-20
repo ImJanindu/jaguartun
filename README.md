@@ -48,15 +48,7 @@ Multi-user proxy panels like 3X-UI are useful when managing dozens of accounts, 
 
 ## Quick Installation
 
-### 1. Free Port 443 (If Replacing 3X-UI or X-UI)
-
-Stop any existing panel before installing so nothing conflicts on port `443`:
-
-```bash
-sudo systemctl disable --now 3x-ui
-```
-
-### 2. Open Port 443 in Your Firewall
+### 1. Open Port 443 in Your Firewall
 
 Allow inbound **TCP** traffic on port `443` in your cloud provider's firewall (for example, Azure Network Security Group). If `ufw` is active on Ubuntu, allow it locally as well:
 
@@ -64,10 +56,10 @@ Allow inbound **TCP** traffic on port `443` in your cloud provider's firewall (f
 sudo ufw allow 443/tcp
 ```
 
-### 3. Download and Run `jaguartun`
+### 2. Download and Run `jaguartun`
 
 ```bash
-sudo curl -fsSL [https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh](https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh) -o /usr/local/bin/jaguartun
+sudo curl -fsSL https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh -o /usr/local/bin/jaguartun
 sudo chmod +x /usr/local/bin/jaguartun
 sudo jaguartun
 ```
