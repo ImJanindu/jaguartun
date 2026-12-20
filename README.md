@@ -4,13 +4,12 @@ A lightweight, single-user VLESS + WebSocket + TLS installer and CLI manager pow
 
 ## Why This Exists
 
-Multi-user panels like X-UI are helpful when managing dozens of accounts, but they run a web dashboard, database, and monitoring stack that a personal server does not need.
+Multi-user panels like 3X-UI are helpful when managing dozens of accounts, but they run a web dashboard, database, and monitoring stack that a personal server does not need.
 
 `jaguartun` strips the server down to a single official Xray-core binary, one JSON configuration file, a 10-year pinned self-signed leaf certificate, and a tiny terminal menu for maintenance.
 
 ## Features
 
-- Interactive setup with no hardcoded IPs, UUIDs, ports, or SNI values
 - Automatic public IPv4 detection and UUID generation
 - 10-year ECDSA self-signed leaf certificate (`CA:FALSE`, `serverAuth`) compatible with Xray-core v26+ pinning
 - Outputs both a pinned Xray-core `pcs=` link (no `allowInsecure`) and a fallback `allowInsecure=1` link
@@ -85,7 +84,7 @@ From the menu you can:
 8. Uninstall Xray-core and remove all `jaguartun` files
 
 ## Developer
-Janindu Malshan - [GitHub](https://github.com/imjanindu), [LinkedIn](https://linkedin.com/in/imjanindu)
+Janindu Malshan : [GitHub](https://github.com/imjanindu), [LinkedIn](https://linkedin.com/in/imjanindu)
 
 ## License
 
