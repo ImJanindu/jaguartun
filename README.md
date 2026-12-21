@@ -22,7 +22,8 @@ Multi-user proxy panels like 3X-UI are useful when managing dozens of accounts, 
 - **10-Year Leaf Certificate:** Creates an ECDSA self-signed leaf certificate (`CA:FALSE`, `serverAuth`) compatible with Xray-core v26+ pinning.
 - **Dual Client Output:** Generates both a pinned Xray-core `pcs=` URI (no `allowInsecure`) and a fallback `allowInsecure=1` URI.
 - **Strict Sing-box TUN JSON:** Exports a ready-to-paste Sing-box 1.13/1.14 outbound block using `certificate_public_key_sha256`.
-- **Built-In Performance Tuning:** Enables Linux TCP BBR with `fq` pacing and disables Xray access logging (`"access": "none"`).
+- **Built-In Performance Tuning:** Automatically enables Linux TCP BBR with `fq` pacing and disables Xray access logging (`"access": "none"`).
+- **Optional Server-Side AdBlock:** Toggle AdGuard Public DNS (DoH) ad and tracker blocking on or off from the menu (disabled by default on initial install).
 - **Minimal Footprint:** Installs Xray-core without unnecessary GeoIP or GeoSite data files.
 - **Self-Updating CLI Menu:** Manage status checks, Xray-core updates, script updates, logs, and clean removal from `sudo jaguartun`.
 
@@ -59,12 +60,12 @@ sudo ufw allow 443/tcp
 ### 2. Download and Run `jaguartun`
 
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh -o /usr/local/bin/jaguartun
+sudo curl -fsSL [https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh](https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh) -o /usr/local/bin/jaguartun
 sudo chmod +x /usr/local/bin/jaguartun
 sudo jaguartun
 ```
 
-Follow the interactive prompts (press `Enter` to accept defaults). The script automatically configures Xray-core, generates your leaf certificate, enables TCP BBR, and prints your connection links.
+Follow the interactive prompts (press `Enter` to accept defaults). The script automatically configures Xray-core, generates your leaf certificate, enables TCP BBR, and prints your connection links. Server-side AdBlock stays disabled by default until you enable it from the menu.
 
 ---
 
@@ -93,14 +94,15 @@ sudo jaguartun
 | --- | --- | --- |
 | `1` | Credentials & Status | Show both VLESS share links, UUID, and SHA-256 certificate hashes |
 | `2` | Credentials & Status | Print the Sing-box pinned outbound JSON block |
-| `3` | Credentials & Status | Check Xray version, `systemd` state, TCP BBR, access log status, cert expiry, and port binding |
+| `3` | Credentials & Status | Check Xray version, `systemd` state, TCP BBR, access log, AdBlock state, cert expiry, and port binding |
 | `4` | Updates | Update Xray-core safely (validates `config.json` before restarting) |
 | `5` | Updates | Pull the latest `jaguartun.sh` from GitHub, validate syntax, and reload the menu |
-| `6` | Maintenance | Enable TCP BBR and disable access logs without changing your UUID or certificate |
-| `7` | Maintenance | Restart the Xray service |
-| `8` | Maintenance | View the last 25 Xray log lines |
-| `9` | Maintenance | Reconfigure IP, SNI, port, path, UUID, and regenerate the certificate |
-| `10` | Maintenance | Completely remove Xray-core, configs, certificates, BBR config, and `jaguartun` |
+| `6` | Maintenance | Enable TCP BBR and disable access logs without changing your UUID, cert, or AdBlock state |
+| `7` | Maintenance | Toggle server-side AdBlock (AdGuard Public DNS DoH) on or off |
+| `8` | Maintenance | Restart the Xray service |
+| `9` | Maintenance | View the last 25 Xray log lines |
+| `10` | Maintenance | Reconfigure IP, SNI, port, path, UUID, and regenerate the certificate |
+| `11` | Maintenance | Completely remove Xray-core, configs, certificates, BBR config, and `jaguartun` |
 
 ### Common Workflows
 
@@ -108,9 +110,13 @@ sudo jaguartun
 
 Open `sudo jaguartun` and select **`3`**. Confirm that `Systemd state` is `active`, `TCP BBR` shows `bbr (qdisc: fq)`, `Access log` is `disabled (optimized)`, and `Cert profile` reports `CA:FALSE leaf`.
 
+**Toggle Server-Side AdBlock**
+
+Select **`7`** to switch AdGuard Public DNS (DoH) filtering on or off. This adds no extra daemons or blocklist files and keeps your existing UUID, certificate, and client profiles unchanged. It blocks most website banners, trackers, and in-app ad domains, though it does not block in-video ads inside the official YouTube app.
+
 **Apply Optimizations to an Existing Setup**
 
-If you upgraded from an older version, select **`6`**. This enables TCP BBR and updates `config.json` with `"access": "none"` while keeping your current UUID, certificate, and client profiles intact.
+If you upgraded from an older version, select **`6`**. This enables TCP BBR and updates `config.json` with `"access": "none"` while keeping your current UUID, certificate, and AdBlock setting intact.
 
 **Keep Everything Updated**
 
