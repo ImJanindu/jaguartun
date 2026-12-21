@@ -10,6 +10,7 @@ CERT_FILE="${CERT_DIR}/fullchain.pem"
 KEY_FILE="${CERT_DIR}/privkey.pem"
 META_FILE="${CONFIG_DIR}/${APP_NAME}.env"
 BBR_CONF="/etc/sysctl.d/99-bbr.conf"
+ADGUARD_DOH_URL="https+local://dns.adguard-dns.com/dns-query"
 INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 SCRIPT_URL="https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh"
 
@@ -193,13 +194,83 @@ cert_is_leaf() {
   [[ "$ext_out" == *"CA:FALSE"* ]]
 }
 
+adblock_is_enabled() {
+  [[ -f "${CONFIG_FILE}" ]] && grep -q 'dns.adguard-dns.com' "${CONFIG_FILE}"
+}
+
 write_xray_config() {
   local port="$1"
   local uuid="$2"
   local ws_path="$3"
+  local adblock="${4:-false}"
 
   mkdir -p "${CONFIG_DIR}"
-  cat > "${CONFIG_FILE}" <<EOF
+
+  if [[ "${adblock}" == "true" ]]; then
+    cat > "${CONFIG_FILE}" <<EOF
+{
+  "log": {
+    "access": "none",
+    "loglevel": "warning"
+  },
+  "dns": {
+    "servers": [
+      "${ADGUARD_DOH_URL}"
+    ]
+  },
+  "inbounds": [
+    {
+      "port": ${port},
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "${uuid}"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": [
+            "http/1.1"
+          ],
+          "certificates": [
+            {
+              "certificateFile": "${CERT_FILE}",
+              "keyFile": "${KEY_FILE}"
+            }
+          ]
+        },
+        "wsSettings": {
+          "path": "${ws_path}"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "tag": "direct",
+      "settings": {
+        "domainStrategy": "UseIP"
+      }
+    }
+  ]
+}
+EOF
+  else
+    cat > "${CONFIG_FILE}" <<EOF
 {
   "log": {
     "access": "none",
@@ -245,6 +316,7 @@ write_xray_config() {
   ]
 }
 EOF
+  fi
 
   local xray_group
   xray_group=$(id -gn xray 2>/dev/null || echo "nobody")
@@ -262,6 +334,7 @@ write_meta() {
     printf 'UUID=%q\n' "$6"
     printf 'CERT_SHA256=%q\n' "$7"
     printf 'SPKI_SHA256=%q\n' "$8"
+    printf 'ADBLOCK_ENABLED=%q\n' "${9:-false}"
   } > "${META_FILE}"
   chmod 600 "${META_FILE}"
 }
@@ -280,6 +353,14 @@ load_meta() {
     fi
     if [[ -z "${SPKI_SHA256:-}" ]]; then
       SPKI_SHA256=$(get_spki_sha256_b64)
+    fi
+  fi
+
+  if [[ -z "${ADBLOCK_ENABLED:-}" ]]; then
+    if adblock_is_enabled; then
+      ADBLOCK_ENABLED="true"
+    else
+      ADBLOCK_ENABLED="false"
     fi
   fi
 }
@@ -362,9 +443,11 @@ configure_vless() {
   cert_sha256=$(get_cert_sha256_hex)
   spki_sha256=$(get_spki_sha256_b64)
 
-  echo "Writing optimized Xray-core configuration..."
-  write_xray_config "${port}" "${uuid}" "${ws_path}"
-  write_meta "${server_ip}" "${sni_host}" "${port}" "${ws_path}" "${remark}" "${uuid}" "${cert_sha256}" "${spki_sha256}"
+  local adblock_enabled="false"
+
+  echo "Writing optimized Xray-core configuration (AdBlock disabled by default)..."
+  write_xray_config "${port}" "${uuid}" "${ws_path}" "${adblock_enabled}"
+  write_meta "${server_ip}" "${sni_host}" "${port}" "${ws_path}" "${remark}" "${uuid}" "${cert_sha256}" "${spki_sha256}" "${adblock_enabled}"
 
   echo "Enabling TCP BBR congestion control..."
   enable_bbr
@@ -385,11 +468,49 @@ apply_optimizations() {
   enable_bbr
 
   if load_meta; then
-    write_xray_config "${PORT}" "${UUID}" "${WS_PATH}"
+    write_xray_config "${PORT}" "${UUID}" "${WS_PATH}" "${ADBLOCK_ENABLED}"
     /usr/local/bin/xray run -test -config "${CONFIG_FILE}"
     systemctl restart xray
-    echo "Config updated with access logging disabled (existing UUID and cert preserved)."
+    echo "Config updated with access logging disabled (existing UUID, cert, and AdBlock state preserved)."
   fi
+  echo ""
+}
+
+toggle_adblock() {
+  load_meta || return
+
+  local prev_state="${ADBLOCK_ENABLED}"
+  local next_state="true"
+  if [[ "${prev_state}" == "true" ]]; then
+    next_state="false"
+  fi
+
+  echo ""
+  if [[ "${next_state}" == "true" ]]; then
+    echo "Enabling server-side AdBlock (AdGuard Public DNS DoH)..."
+  else
+    echo "Disabling server-side AdBlock..."
+  fi
+
+  write_xray_config "${PORT}" "${UUID}" "${WS_PATH}" "${next_state}"
+
+  if ! /usr/local/bin/xray run -test -config "${CONFIG_FILE}" >/dev/null 2>&1; then
+    echo "Error: Config validation failed. Rolling back to previous state." >&2
+    write_xray_config "${PORT}" "${UUID}" "${WS_PATH}" "${prev_state}"
+    return 1
+  fi
+
+  ADBLOCK_ENABLED="${next_state}"
+  write_meta "${SERVER_IP}" "${SNI_HOST}" "${PORT}" "${WS_PATH}" "${REMARK}" "${UUID}" "${CERT_SHA256}" "${SPKI_SHA256}" "${ADBLOCK_ENABLED}"
+  systemctl restart xray
+
+  if [[ "${ADBLOCK_ENABLED}" == "true" ]]; then
+    echo "Server-side AdBlock is now ENABLED (AdGuard DNS DoH + sniffing)."
+    echo "Blocks general web/app ads and trackers. Does not block YouTube app video ads."
+  else
+    echo "Server-side AdBlock is now DISABLED (default routing restored)."
+  fi
+  echo "Your UUID, certificate, and client links were not changed."
   echo ""
 }
 
@@ -425,7 +546,7 @@ show_links() {
   echo ""
   echo "Tip: For strict pinned TLS on Sing-box TUN clients, use menu option 2."
   if ! cert_is_leaf; then
-    echo "Warning: Existing cert is not CA:FALSE. Run menu option 9 to regenerate."
+    echo "Warning: Existing cert is not CA:FALSE. Run menu option 10 to regenerate."
   fi
   echo ""
 }
@@ -489,6 +610,12 @@ check_status() {
     echo "Access log    : default (run option 6 to disable)"
   fi
 
+  if adblock_is_enabled; then
+    echo "AdBlock DNS   : enabled (AdGuard DoH)"
+  else
+    echo "AdBlock DNS   : disabled (default)"
+  fi
+
   if [[ -f "${CERT_FILE}" ]]; then
     local expiry
     expiry=$(openssl x509 -enddate -noout -in "${CERT_FILE}" 2>/dev/null | cut -d= -f2 || echo "unknown")
@@ -496,7 +623,7 @@ check_status() {
     if cert_is_leaf; then
       echo "Cert profile  : CA:FALSE leaf (Xray v26+ pinned compatible)"
     else
-      echo "Cert profile  : WARNING - CA:TRUE (regenerate via option 9)"
+      echo "Cert profile  : WARNING - CA:TRUE (regenerate via option 10)"
     fi
   else
     echo "Cert status   : Missing (${CERT_FILE})"
@@ -592,6 +719,11 @@ uninstall_all() {
 
 show_menu() {
   while true; do
+    local adblock_tag="OFF"
+    if adblock_is_enabled; then
+      adblock_tag="ON"
+    fi
+
     echo "=========================================="
     echo "        jaguartun Minimal Manager"
     echo "=========================================="
@@ -606,13 +738,14 @@ show_menu() {
     echo ""
     echo "[ Maintenance ]"
     echo " 6) Enable TCP BBR & Optimize Config"
-    echo " 7) Restart Service"
-    echo " 8) View Recent Logs"
-    echo " 9) Reconfigure Account"
-    echo "10) Uninstall"
+    echo " 7) Toggle Server AdBlock (AdGuard DNS) [${adblock_tag}]"
+    echo " 8) Restart Service"
+    echo " 9) View Recent Logs"
+    echo "10) Reconfigure Account"
+    echo "11) Uninstall"
     echo " 0) Exit"
     echo "=========================================="
-    read -r -p "Select an option [0-10]: " choice
+    read -r -p "Select an option [0-11]: " choice
 
     case "$choice" in
       1) show_links ;;
@@ -621,12 +754,13 @@ show_menu() {
       4) update_core ;;
       5) update_script ;;
       6) apply_optimizations ;;
-      7) restart_service ;;
-      8) view_logs ;;
-      9) configure_vless ;;
-      10) uninstall_all ;;
+      7) toggle_adblock ;;
+      8) restart_service ;;
+      9) view_logs ;;
+      10) configure_vless ;;
+      11) uninstall_all ;;
       0) exit 0 ;;
-      *) echo "Invalid option. Choose between 0 and 10." ;;
+      *) echo "Invalid option. Choose between 0 and 11." ;;
     esac
   done
 }
