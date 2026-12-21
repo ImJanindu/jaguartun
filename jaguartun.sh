@@ -2,6 +2,7 @@
 set -euo pipefail
 
 APP_NAME="jaguartun"
+STABILITY_REV="2"
 SCRIPT_PATH="/usr/local/bin/${APP_NAME}"
 CONFIG_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
@@ -9,7 +10,10 @@ CERT_DIR="${CONFIG_DIR}/certs"
 CERT_FILE="${CERT_DIR}/fullchain.pem"
 KEY_FILE="${CERT_DIR}/privkey.pem"
 META_FILE="${CONFIG_DIR}/${APP_NAME}.env"
-BBR_CONF="/etc/sysctl.d/99-bbr.conf"
+SYSCTL_CONF="/etc/sysctl.d/99-jaguartun.conf"
+OLD_BBR_CONF="/etc/sysctl.d/99-bbr.conf"
+SYSTEMD_DROPIN_DIR="/etc/systemd/system/xray.service.d"
+SYSTEMD_DROPIN_FILE="${SYSTEMD_DROPIN_DIR}/99-jaguartun.conf"
 ADGUARD_DOH_URL="https+local://dns.adguard-dns.com/dns-query"
 INSTALLER_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
 SCRIPT_URL="https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh"
@@ -88,35 +92,54 @@ install_xray_core() {
   bash -c "$(curl -fsSL "${INSTALLER_URL}")" @ install --without-geodata
 }
 
-enable_bbr() {
-  local current_cc current_qdisc available_cc
-  current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-  current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
-
-  if [[ "$current_cc" == "bbr" && "$current_qdisc" == "fq" ]]; then
-    echo "TCP BBR (with fq) is already active."
-    return 0
-  fi
-
+apply_kernel_stability() {
   modprobe tcp_bbr 2>/dev/null || true
   modprobe sch_fq 2>/dev/null || true
 
+  local available_cc
   available_cc=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo "")
-  if [[ " ${available_cc} " != *" bbr "* ]]; then
-    echo "Warning: This kernel does not advertise tcp_bbr. Skipping BBR setup."
-    return 0
-  fi
 
-  cat > "${BBR_CONF}" <<EOF
-net.core.default_qdisc=fq
-net.ipv4.tcp_congestion_control=bbr
-EOF
+  rm -f "${OLD_BBR_CONF}"
 
-  if sysctl -p "${BBR_CONF}" >/dev/null 2>&1; then
-    echo "TCP BBR enabled: $(sysctl -n net.ipv4.tcp_congestion_control) (qdisc: $(sysctl -n net.core.default_qdisc))."
+  {
+    echo "# jaguartun network and upload stability tuning"
+    if [[ " ${available_cc} " == *" bbr "* ]]; then
+      echo "net.core.default_qdisc = fq"
+      echo "net.ipv4.tcp_congestion_control = bbr"
+    fi
+    echo "net.ipv4.tcp_mtu_probing = 1"
+    echo "net.ipv4.tcp_slow_start_after_idle = 0"
+    echo "net.ipv4.tcp_keepalive_time = 60"
+    echo "net.ipv4.tcp_keepalive_intvl = 15"
+    echo "net.ipv4.tcp_keepalive_probes = 5"
+    echo "net.ipv4.tcp_fin_timeout = 15"
+    echo "net.ipv4.tcp_tw_reuse = 1"
+    echo "net.core.somaxconn = 4096"
+    echo "net.ipv4.tcp_max_syn_backlog = 4096"
+    echo "net.core.netdev_max_backlog = 4096"
+    echo "net.core.rmem_max = 16777216"
+    echo "net.core.wmem_max = 16777216"
+    echo "net.ipv4.tcp_rmem = 4096 87380 16777216"
+    echo "net.ipv4.tcp_wmem = 4096 65536 16777216"
+    echo "net.ipv4.tcp_notsent_lowat = 16384"
+  } > "${SYSCTL_CONF}"
+
+  if sysctl -e -p "${SYSCTL_CONF}" >/dev/null 2>&1; then
+    echo "Kernel stability applied: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown), MTU probing: $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown))."
   else
-    echo "Warning: Could not apply ${BBR_CONF} automatically."
+    echo "Warning: Could not apply all kernel parameters in ${SYSCTL_CONF}."
   fi
+}
+
+apply_systemd_stability() {
+  mkdir -p "${SYSTEMD_DROPIN_DIR}"
+  cat > "${SYSTEMD_DROPIN_FILE}" <<EOF
+[Service]
+LimitNOFILE=65535
+Restart=on-failure
+RestartSec=3s
+EOF
+  systemctl daemon-reload 2>/dev/null || true
 }
 
 generate_leaf_cert() {
@@ -213,6 +236,16 @@ write_xray_config() {
     "access": "none",
     "loglevel": "warning"
   },
+  "policy": {
+    "levels": {
+      "0": {
+        "handshake": 10,
+        "connIdle": 300,
+        "uplinkOnly": 5,
+        "downlinkOnly": 5
+      }
+    }
+  },
   "dns": {
     "servers": [
       "${ADGUARD_DOH_URL}"
@@ -245,7 +278,12 @@ write_xray_config() {
           ]
         },
         "wsSettings": {
-          "path": "${ws_path}"
+          "path": "${ws_path}",
+          "heartbeatPeriod": 30
+        },
+        "sockopt": {
+          "tcpKeepAliveIdle": 60,
+          "tcpKeepAliveInterval": 15
         }
       },
       "sniffing": {
@@ -276,6 +314,16 @@ EOF
     "access": "none",
     "loglevel": "warning"
   },
+  "policy": {
+    "levels": {
+      "0": {
+        "handshake": 10,
+        "connIdle": 300,
+        "uplinkOnly": 5,
+        "downlinkOnly": 5
+      }
+    }
+  },
   "inbounds": [
     {
       "port": ${port},
@@ -303,7 +351,12 @@ EOF
           ]
         },
         "wsSettings": {
-          "path": "${ws_path}"
+          "path": "${ws_path}",
+          "heartbeatPeriod": 30
+        },
+        "sockopt": {
+          "tcpKeepAliveIdle": 60,
+          "tcpKeepAliveInterval": 15
         }
       }
     }
@@ -335,6 +388,7 @@ write_meta() {
     printf 'CERT_SHA256=%q\n' "$7"
     printf 'SPKI_SHA256=%q\n' "$8"
     printf 'ADBLOCK_ENABLED=%q\n' "${9:-false}"
+    printf 'STABILITY_REV=%q\n' "${10:-0}"
   } > "${META_FILE}"
   chmod 600 "${META_FILE}"
 }
@@ -363,6 +417,42 @@ load_meta() {
       ADBLOCK_ENABLED="false"
     fi
   fi
+
+  STABILITY_REV="${STABILITY_REV:-0}"
+}
+
+run_stability_tuning() {
+  apply_kernel_stability
+  apply_systemd_stability
+
+  if [[ ! -f "${META_FILE}" ]]; then
+    return 0
+  fi
+
+  load_meta || return 0
+
+  local backup_cfg
+  backup_cfg=$(mktemp)
+  if [[ -f "${CONFIG_FILE}" ]]; then
+    cp -a "${CONFIG_FILE}" "${backup_cfg}"
+  fi
+
+  write_xray_config "${PORT}" "${UUID}" "${WS_PATH}" "${ADBLOCK_ENABLED}"
+
+  if ! /usr/local/bin/xray run -test -config "${CONFIG_FILE}" >/dev/null 2>&1; then
+    echo "Warning: Tuned Xray config failed validation. Restoring previous config." >&2
+    if [[ -s "${backup_cfg}" ]]; then
+      mv "${backup_cfg}" "${CONFIG_FILE}"
+    else
+      rm -f "${backup_cfg}"
+    fi
+    return 1
+  fi
+  rm -f "${backup_cfg}"
+
+  write_meta "${SERVER_IP}" "${SNI_HOST}" "${PORT}" "${WS_PATH}" "${REMARK}" "${UUID}" "${CERT_SHA256}" "${SPKI_SHA256}" "${ADBLOCK_ENABLED}" "${STABILITY_REV}"
+  systemctl restart xray
+  echo "Xray stability config applied (UUID, certificate, and AdBlock state preserved)."
 }
 
 configure_vless() {
@@ -447,10 +537,11 @@ configure_vless() {
 
   echo "Writing optimized Xray-core configuration (AdBlock disabled by default)..."
   write_xray_config "${port}" "${uuid}" "${ws_path}" "${adblock_enabled}"
-  write_meta "${server_ip}" "${sni_host}" "${port}" "${ws_path}" "${remark}" "${uuid}" "${cert_sha256}" "${spki_sha256}" "${adblock_enabled}"
+  write_meta "${server_ip}" "${sni_host}" "${port}" "${ws_path}" "${remark}" "${uuid}" "${cert_sha256}" "${spki_sha256}" "${adblock_enabled}" "${STABILITY_REV}"
 
-  echo "Enabling TCP BBR congestion control..."
-  enable_bbr
+  echo "Applying TCP BBR and upload stability tuning..."
+  apply_kernel_stability
+  apply_systemd_stability
 
   echo "Validating configuration and starting Xray..."
   /usr/local/bin/xray run -test -config "${CONFIG_FILE}"
@@ -464,15 +555,8 @@ configure_vless() {
 
 apply_optimizations() {
   echo ""
-  echo "=== Applying Performance Optimizations ==="
-  enable_bbr
-
-  if load_meta; then
-    write_xray_config "${PORT}" "${UUID}" "${WS_PATH}" "${ADBLOCK_ENABLED}"
-    /usr/local/bin/xray run -test -config "${CONFIG_FILE}"
-    systemctl restart xray
-    echo "Config updated with access logging disabled (existing UUID, cert, and AdBlock state preserved)."
-  fi
+  echo "=== Applying Performance & Stability Optimizations ==="
+  run_stability_tuning
   echo ""
 }
 
@@ -501,7 +585,7 @@ toggle_adblock() {
   fi
 
   ADBLOCK_ENABLED="${next_state}"
-  write_meta "${SERVER_IP}" "${SNI_HOST}" "${PORT}" "${WS_PATH}" "${REMARK}" "${UUID}" "${CERT_SHA256}" "${SPKI_SHA256}" "${ADBLOCK_ENABLED}"
+  write_meta "${SERVER_IP}" "${SNI_HOST}" "${PORT}" "${WS_PATH}" "${REMARK}" "${UUID}" "${CERT_SHA256}" "${SPKI_SHA256}" "${ADBLOCK_ENABLED}" "${STABILITY_REV}"
   systemctl restart xray
 
   if [[ "${ADBLOCK_ENABLED}" == "true" ]]; then
@@ -604,6 +688,12 @@ check_status() {
   echo "Systemd state : $(systemctl is-active xray 2>/dev/null || true)"
   echo "TCP BBR       : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown) (qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown))"
 
+  if [[ -f "${SYSCTL_CONF}" && -f "${SYSTEMD_DROPIN_FILE}" ]]; then
+    echo "Stability     : tuned (MTU probing: $(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null || echo unknown), WS heartbeat: 30s, FD: 65535)"
+  else
+    echo "Stability     : default (run option 6 to apply)"
+  fi
+
   if [[ -f "${CONFIG_FILE}" ]] && grep -q '"access": "none"' "${CONFIG_FILE}"; then
     echo "Access log    : disabled (optimized)"
   else
@@ -683,9 +773,9 @@ update_script() {
 
   install -m 755 "${tmp_script}" "${SCRIPT_PATH}"
   rm -f "${tmp_script}"
-  echo "${APP_NAME} updated successfully. Reloading menu..."
+  echo "${APP_NAME} updated successfully. Reloading and applying stability tuning..."
   echo ""
-  exec "${SCRIPT_PATH}"
+  exec "${SCRIPT_PATH}" --post-update
 }
 
 restart_service() {
@@ -712,7 +802,9 @@ uninstall_all() {
 
   bash -c "$(curl -fsSL "${INSTALLER_URL}")" @ remove --purge || true
   rm -rf "${CONFIG_DIR}"
-  rm -f "${SCRIPT_PATH}" "${BBR_CONF}"
+  rm -f "${SCRIPT_PATH}" "${SYSCTL_CONF}" "${OLD_BBR_CONF}" "${SYSTEMD_DROPIN_FILE}"
+  rmdir "${SYSTEMD_DROPIN_DIR}" 2>/dev/null || true
+  systemctl daemon-reload 2>/dev/null || true
   echo "Xray-core and ${APP_NAME} have been completely removed."
   exit 0
 }
@@ -767,11 +859,27 @@ show_menu() {
 
 main() {
   require_root
+  local mode="${1:-}"
+
   if [[ ! -f "${CONFIG_FILE}" || ! -f "${META_FILE}" ]]; then
     install_dependencies
     install_xray_core
     configure_vless
+  else
+    local current_rev="0"
+    if [[ -f "${META_FILE}" ]]; then
+      # shellcheck disable=SC1090
+      current_rev=$(source "${META_FILE}" 2>/dev/null && printf '%s' "${STABILITY_REV:-0}" || echo "0")
+    fi
+
+    if [[ "${mode}" == "--post-update" || "${current_rev}" != "${STABILITY_REV}" || ! -f "${SYSCTL_CONF}" || ! -f "${SYSTEMD_DROPIN_FILE}" ]]; then
+      echo ""
+      echo "Applying automatic network and upload stability tuning..."
+      run_stability_tuning
+      echo ""
+    fi
   fi
+
   show_menu
 }
 
