@@ -60,7 +60,7 @@ sudo ufw allow 443/tcp
 ### 2. Download and Run `jaguartun`
 
 ```bash
-sudo curl -fsSL [https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh](https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh) -o /usr/local/bin/jaguartun
+sudo curl -fsSL https://raw.githubusercontent.com/imjanindu/jaguartun/main/jaguartun.sh -o /usr/local/bin/jaguartun
 sudo chmod +x /usr/local/bin/jaguartun
 sudo jaguartun
 ```
